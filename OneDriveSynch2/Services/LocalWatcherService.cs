@@ -22,13 +22,19 @@ public sealed class LocalWatcherService : IAsyncDisposable
     // Timestamp comparisons tolerate small clock/metadata skew between local and remote.
     private static readonly TimeSpan TimestampTolerance = TimeSpan.FromSeconds(2);
 
-    private enum LocalEventType { Created, Changed, Renamed, Deleted }
+    private enum LocalEventType { Created, Changed, Renamed, Deleted, DeletedWhileStopped }
 
-    private readonly record struct LocalFileEvent(LocalEventType Type, string Path, string? OldPath = null);
+    /// <param name="Expected">
+    /// For <see cref="LocalEventType.DeletedWhileStopped"/>: the OneDrive item as last synced.
+    /// The remote copy is only deleted if it still matches.
+    /// </param>
+    private readonly record struct LocalFileEvent(
+        LocalEventType Type, string Path, string? OldPath = null, SnapshotEntry? Expected = null);
 
     private readonly GraphServiceClient _graph;
     private readonly SyncOptions _options;
     private readonly SyncLock _syncLock;
+    private readonly OneDriveSnapshot _startupSnapshot;
 
     private readonly Channel<LocalFileEvent> _channel =
         System.Threading.Channels.Channel.CreateUnbounded<LocalFileEvent>(new UnboundedChannelOptions
@@ -45,11 +51,17 @@ public sealed class LocalWatcherService : IAsyncDisposable
     private string? _driveId;
     private string _remoteRoot = "/";
 
-    public LocalWatcherService(GraphServiceClient graph, SyncOptions options, SyncLock syncLock)
+    /// <param name="startupSnapshot">
+    /// The OneDrive snapshot persisted by the previous run: the last known synced state, used by
+    /// the startup scan to find local changes made while the app was not running.
+    /// </param>
+    public LocalWatcherService(
+        GraphServiceClient graph, SyncOptions options, SyncLock syncLock, OneDriveSnapshot startupSnapshot)
     {
         _graph = graph ?? throw new ArgumentNullException(nameof(graph));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _syncLock = syncLock ?? throw new ArgumentNullException(nameof(syncLock));
+        _startupSnapshot = startupSnapshot ?? throw new ArgumentNullException(nameof(startupSnapshot));
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -71,7 +83,11 @@ public sealed class LocalWatcherService : IAsyncDisposable
         _watcher.Error += OnError;
         _watcher.EnableRaisingEvents = true;
 
-        AnsiConsole.MarkupLine($"[green]Local watcher active[/] on {_options.LocalPath.EscapeMarkup()}");
+        AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [green]Local watcher active[/] on {_options.LocalPath.EscapeMarkup()}");
+
+        // Scan after the watcher is live so nothing changed during the scan slips through.
+        // A file queued by both is harmless: uploads compare timestamps first.
+        EnqueueStartupScan();
 
         try
         {
@@ -90,7 +106,7 @@ public sealed class LocalWatcherService : IAsyncDisposable
                     catch (Exception ex)
                     {
                         AnsiConsole.MarkupLine(
-                            $"[red]Local sync failed[/] {evt.Path.EscapeMarkup()}: {ex.Message.EscapeMarkup()}");
+                            $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Local sync failed[/] {evt.Path.EscapeMarkup()}: {ex.Message.EscapeMarkup()}");
                     }
                 }
             }
@@ -106,8 +122,94 @@ public sealed class LocalWatcherService : IAsyncDisposable
         LocalEventType.Created or LocalEventType.Changed => ProcessUploadAsync(evt.Path, cancellationToken),
         LocalEventType.Renamed => ProcessRenameAsync(evt.OldPath!, evt.Path, cancellationToken),
         LocalEventType.Deleted => ProcessDeleteAsync(evt.Path, cancellationToken),
+        LocalEventType.DeletedWhileStopped => ProcessDeletedWhileStoppedAsync(evt.Path, evt.Expected!, cancellationToken),
         _ => Task.CompletedTask,
     };
+
+    // ---- Startup scan -----------------------------------------------------
+
+    /// <summary>
+    /// Catches up on local changes made while the app was not running, which the
+    /// <see cref="FileSystemWatcher"/> never saw. Compares the local tree with the snapshot of the
+    /// last sync and queues: an upload check for every file that is new or whose timestamp no
+    /// longer matches, and a remote delete for every file that was synced but is now missing.
+    /// </summary>
+    private void EnqueueStartupScan()
+    {
+        var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(_options.LocalPath));
+        var unreadableDirs = new List<string>();
+        var localFileCount = 0;
+        var toCheck = 0;
+
+        var pendingDirs = new Stack<string>();
+        pendingDirs.Push(root);
+        while (pendingDirs.TryPop(out var dir))
+        {
+            FileInfo[] files;
+            DirectoryInfo[] subdirs;
+            try
+            {
+                var dirInfo = new DirectoryInfo(dir);
+                files = dirInfo.GetFiles();
+                subdirs = dirInfo.GetDirectories();
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                // Remember it: files we cannot see must not be mistaken for deleted ones.
+                unreadableDirs.Add(dir);
+                AnsiConsole.MarkupLine(
+                    $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [yellow]Startup scan skipped[/] {Relative(dir).EscapeMarkup()}: {ex.Message.EscapeMarkup()}");
+                continue;
+            }
+
+            foreach (var subdir in subdirs)
+            {
+                // Directory links are not followed: they can loop back into the tree.
+                if (!IsExcluded(subdir.FullName) && (subdir.Attributes & FileAttributes.ReparsePoint) == 0)
+                    pendingDirs.Push(subdir.FullName);
+            }
+
+            foreach (var file in files)
+            {
+                if (IsExcluded(file.FullName)) continue;
+                localFileCount++;
+
+                if (_startupSnapshot.ByPath.TryGetValue(Relative(file.FullName), out var entry) &&
+                    (file.LastWriteTimeUtc - entry.LastModified.UtcDateTime).Duration() <= TimestampTolerance)
+                    continue; // Unchanged since the last sync; any OneDrive-side change is the poller's job.
+
+                _channel.Writer.TryWrite(new LocalFileEvent(LocalEventType.Changed, file.FullName));
+                toCheck++;
+            }
+        }
+
+        var missing = new List<(string LocalPath, SnapshotEntry Entry)>();
+        foreach (var entry in _startupSnapshot.ByPath.Values)
+        {
+            if (!entry.LocalPresent) continue; // Never synced down, so not a local delete.
+
+            var localPath = Path.Combine(root, entry.RelativePath.Replace('/', Path.DirectorySeparatorChar));
+            if (IsExcluded(localPath) || IsUnderAny(localPath, unreadableDirs) || File.Exists(localPath))
+                continue;
+
+            missing.Add((localPath, entry));
+        }
+
+        if (missing.Count > 0 && localFileCount == 0)
+        {
+            // An empty folder more likely means an unmounted drive or a wiped disk than a
+            // deliberate "delete everything", so refuse to mirror that to OneDrive.
+            AnsiConsole.MarkupLine(
+                $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [yellow]Local folder is empty[/] but {missing.Count} file(s) were synced before — not deleting them from OneDrive. Delete them on OneDrive yourself if that is intended.");
+            missing.Clear();
+        }
+
+        foreach (var (localPath, entry) in missing)
+            _channel.Writer.TryWrite(new LocalFileEvent(LocalEventType.DeletedWhileStopped, localPath, Expected: entry));
+
+        AnsiConsole.MarkupLine(
+            $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [grey]Startup scan: {localFileCount} local file(s), {toCheck} new or changed, {missing.Count} deleted while stopped.[/]");
+    }
 
     // ---- Event handlers ---------------------------------------------------
 
@@ -141,7 +243,7 @@ public sealed class LocalWatcherService : IAsyncDisposable
     }
 
     private void OnError(object sender, ErrorEventArgs e) =>
-        AnsiConsole.MarkupLine($"[red]Local watcher error:[/] {e.GetException().Message.EscapeMarkup()}");
+        AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Local watcher error:[/] {e.GetException().Message.EscapeMarkup()}");
 
     /// <summary>
     /// Coalesces rapid Created/Changed events on the same path into a single enqueue
@@ -202,7 +304,7 @@ public sealed class LocalWatcherService : IAsyncDisposable
         if (!await WaitForUnlockedAsync(localPath, cancellationToken).ConfigureAwait(false))
         {
             AnsiConsole.MarkupLine(
-                $"[yellow]Skipped (locked)[/] {Relative(localPath).EscapeMarkup()} after {LockedFileMaxRetries} retries.");
+                $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [yellow]Skipped (locked)[/] {Relative(localPath).EscapeMarkup()} after {LockedFileMaxRetries} retries.");
             return;
         }
 
@@ -217,25 +319,25 @@ public sealed class LocalWatcherService : IAsyncDisposable
             var remoteModified = remoteItem.LastModifiedDateTime?.UtcDateTime;
             if (remoteModified is null)
             {
-                await UploadAsync(localPath, remotePath, info.Length, cancellationToken).ConfigureAwait(false);
+                await UploadAsync(localPath, remotePath, info, cancellationToken).ConfigureAwait(false);
                 return;
             }
 
             var diff = info.LastWriteTimeUtc - remoteModified.Value;
             if (diff > TimestampTolerance)
             {
-                await UploadAsync(localPath, remotePath, info.Length, cancellationToken).ConfigureAwait(false);
+                await UploadAsync(localPath, remotePath, info, cancellationToken).ConfigureAwait(false);
             }
             else if (diff < -TimestampTolerance)
             {
                 AnsiConsole.MarkupLine(
-                    $"[yellow]CONFLICT[/] {Relative(localPath).EscapeMarkup()} — OneDrive copy is newer; not uploading.");
+                    $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [yellow]CONFLICT[/] {Relative(localPath).EscapeMarkup()} — OneDrive copy is newer; not uploading.");
             }
             // else: within tolerance -> identical, skip.
         }
         else
         {
-            await UploadAsync(localPath, remotePath, info.Length, cancellationToken).ConfigureAwait(false);
+            await UploadAsync(localPath, remotePath, info, cancellationToken).ConfigureAwait(false);
         }
     }
 
@@ -274,7 +376,7 @@ public sealed class LocalWatcherService : IAsyncDisposable
                 .ConfigureAwait(false);
 
             AnsiConsole.MarkupLine(
-                $"[cyan]Moved[/] {Relative(oldPath).EscapeMarkup()} -> {newRelative.EscapeMarkup()}");
+                $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [cyan]Moved[/] {Relative(oldPath).EscapeMarkup()} -> {newRelative.EscapeMarkup()}");
         }
         else
         {
@@ -282,7 +384,7 @@ public sealed class LocalWatcherService : IAsyncDisposable
                 .DeleteAsync(cancellationToken: cancellationToken)
                 .ConfigureAwait(false);
             AnsiConsole.MarkupLine(
-                $"[red]Deleted remote[/] {Relative(oldPath).EscapeMarkup()} (moved outside watched folder).");
+                $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Deleted remote[/] {Relative(oldPath).EscapeMarkup()} (moved outside watched folder).");
         }
     }
 
@@ -296,36 +398,101 @@ public sealed class LocalWatcherService : IAsyncDisposable
             .DeleteAsync(cancellationToken: cancellationToken)
             .ConfigureAwait(false);
 
-        AnsiConsole.MarkupLine($"[red]Deleted remote[/] {Relative(localPath).EscapeMarkup()}");
+        AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Deleted remote[/] {Relative(localPath).EscapeMarkup()}");
+    }
+
+    private async Task ProcessDeletedWhileStoppedAsync(
+        string localPath, SnapshotEntry expected, CancellationToken cancellationToken)
+    {
+        // Recreated since the scan (or restored by the poller): it is no longer a delete.
+        if (File.Exists(localPath) || Directory.Exists(localPath))
+            return;
+
+        var item = await TryGetRemoteItemAsync(RemotePathFor(localPath), cancellationToken).ConfigureAwait(false);
+        if (item is null) return; // Already gone, or moved on OneDrive.
+
+        var remoteModified = item.LastModifiedDateTime ?? DateTimeOffset.MinValue;
+        if (!string.Equals(item.Id, expected.Id, StringComparison.OrdinalIgnoreCase) ||
+            (remoteModified - expected.LastModified).Duration() > TimestampTolerance)
+        {
+            // Edited (or replaced) on OneDrive after the last sync: the edit wins over the
+            // local delete, and the poller will download it again.
+            AnsiConsole.MarkupLine(
+                $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [yellow]Kept remote[/] {Relative(localPath).EscapeMarkup()} — deleted locally while stopped, but changed on OneDrive since.");
+            return;
+        }
+
+        await _graph.Drives[_driveId].Items[item.Id!]
+            .DeleteAsync(cancellationToken: cancellationToken)
+            .ConfigureAwait(false);
+
+        AnsiConsole.MarkupLine(
+            $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Deleted remote[/] {Relative(localPath).EscapeMarkup()} (deleted locally while stopped)");
     }
 
     // ---- Upload helpers ---------------------------------------------------
 
-    private async Task UploadAsync(string localPath, string remotePath, long size, CancellationToken cancellationToken)
+    /// <param name="info">The local file as it was checked before the upload.</param>
+    private async Task UploadAsync(string localPath, string remotePath, FileInfo info, CancellationToken cancellationToken)
     {
-        await using var stream = new FileStream(
-            localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
-            bufferSize: 81920, useAsync: true);
+        var size = info.Length;
+        var localWriteTimeUtc = info.LastWriteTimeUtc;
 
-        if (size <= SimpleUploadMaxBytes)
+        DriveItem? uploaded;
+        await using (var stream = new FileStream(
+            localPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite,
+            bufferSize: 81920, useAsync: true))
         {
-            await _graph.Drives[_driveId]
-                .Root
-                .ItemWithPath(remotePath)
-                .Content
-                .PutAsync(stream, cancellationToken: cancellationToken)
-                .ConfigureAwait(false);
-        }
-        else
-        {
-            await LargeUploadAsync(remotePath, stream, cancellationToken).ConfigureAwait(false);
+            if (size <= SimpleUploadMaxBytes)
+            {
+                uploaded = await _graph.Drives[_driveId]
+                    .Root
+                    .ItemWithPath(remotePath)
+                    .Content
+                    .PutAsync(stream, cancellationToken: cancellationToken)
+                    .ConfigureAwait(false);
+            }
+            else
+            {
+                uploaded = await LargeUploadAsync(remotePath, stream, cancellationToken).ConfigureAwait(false);
+            }
         }
 
         AnsiConsole.MarkupLine(
-            $"[green]Uploaded[/] {Relative(localPath).EscapeMarkup()} ({FormatSize(size)})");
+            $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [green]Uploaded[/] {Relative(localPath).EscapeMarkup()} ({FormatSize(size)})");
+
+        uploaded ??= await TryGetRemoteItemAsync(remotePath, cancellationToken).ConfigureAwait(false);
+        AlignLocalTimestamp(localPath, localWriteTimeUtc, size, uploaded?.LastModifiedDateTime);
     }
 
-    private async Task LargeUploadAsync(string remotePath, Stream stream, CancellationToken cancellationToken)
+    /// <summary>
+    /// OneDrive stamps an uploaded item with the upload time, which is later than the local file's
+    /// write time, so the poller would see the remote copy as newer and download the file we just
+    /// uploaded. Giving the local file OneDrive's timestamp (as <c>DownloadAsync</c> does after a
+    /// download) keeps a synced file's timestamp identical on both sides.
+    /// </summary>
+    private static void AlignLocalTimestamp(
+        string localPath, DateTime uploadedWriteTimeUtc, long uploadedSize, DateTimeOffset? remoteModified)
+    {
+        if (remoteModified is null) return;
+
+        try
+        {
+            // Written again during the upload: keep its new timestamp so that change gets uploaded too.
+            var current = new FileInfo(localPath);
+            if (!current.Exists || current.LastWriteTimeUtc != uploadedWriteTimeUtc || current.Length != uploadedSize)
+                return;
+
+            File.SetLastWriteTimeUtc(localPath, remoteModified.Value.UtcDateTime);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            // Best effort (e.g. the file is open elsewhere): the poller then re-downloads it once,
+            // as it did before this alignment existed.
+        }
+    }
+
+    private async Task<DriveItem?> LargeUploadAsync(string remotePath, Stream stream, CancellationToken cancellationToken)
     {
         var uploadProps = new Microsoft.Graph.Drives.Item.Items.Item.CreateUploadSession.CreateUploadSessionPostRequestBody
         {
@@ -349,7 +516,8 @@ public sealed class LocalWatcherService : IAsyncDisposable
         var uploadTask = new LargeFileUploadTask<DriveItem>(
             uploadSession, stream, maxSliceSize, _graph.RequestAdapter);
 
-        await uploadTask.UploadAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        var result = await uploadTask.UploadAsync(cancellationToken: cancellationToken).ConfigureAwait(false);
+        return result.ItemResponse; // May be null; the caller then looks the item up.
     }
 
     // ---- Graph helpers ----------------------------------------------------
@@ -420,12 +588,15 @@ public sealed class LocalWatcherService : IAsyncDisposable
 
     // ---- Path helpers -----------------------------------------------------
 
-    private bool IsExcluded(string path)
+    private bool IsExcluded(string path) => IsUnderAny(path, _options.ExcludePathList);
+
+    /// <summary>True if <paramref name="path"/> is one of <paramref name="roots"/> or inside one.</summary>
+    private static bool IsUnderAny(string path, IEnumerable<string> roots)
     {
-        foreach (var excluded in _options.ExcludePathList)
+        foreach (var root in roots)
         {
-            if (path.StartsWith(excluded, StringComparison.OrdinalIgnoreCase) &&
-                (path.Length == excluded.Length || path[excluded.Length] == Path.DirectorySeparatorChar))
+            if (path.StartsWith(root, StringComparison.OrdinalIgnoreCase) &&
+                (path.Length == root.Length || path[root.Length] == Path.DirectorySeparatorChar))
                 return true;
         }
         return false;

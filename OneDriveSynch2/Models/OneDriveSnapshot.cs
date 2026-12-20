@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 
@@ -12,6 +14,14 @@ public sealed class SnapshotEntry
     public string RelativePath { get; set; } = "";
 
     public DateTimeOffset LastModified { get; set; }
+
+    /// <summary>
+    /// Whether the file existed locally when this entry was recorded. Lets the startup scan
+    /// tell a file deleted locally while the app was stopped (true) from one that was never
+    /// synced down, e.g. because it sat in an excluded folder (false). Snapshots written
+    /// before this flag existed load it as false.
+    /// </summary>
+    public bool LocalPresent { get; set; }
 }
 
 /// <summary>
@@ -32,6 +42,18 @@ public sealed class OneDriveSnapshot
         new(StringComparer.OrdinalIgnoreCase);
 
     private static readonly JsonSerializerOptions JsonOptions = new() { WriteIndented = true };
+
+    /// <summary>Snapshot file for a local+remote folder pair (one file per pair).</summary>
+    public static string GetPath(SyncOptions options)
+    {
+        var key = $"{options.LocalPath}|{options.NormalizedOneDrivePath()}";
+        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(key));
+        var hashStr = Convert.ToHexString(hash)[..8];
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
+            "OneDriveSync");
+        return Path.Combine(dir, $"snapshot-{hashStr}.json");
+    }
 
     public static async Task<OneDriveSnapshot> LoadAsync(string path, CancellationToken ct = default)
     {

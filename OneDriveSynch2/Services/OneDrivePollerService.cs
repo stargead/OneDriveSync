@@ -1,5 +1,3 @@
-using System.Security.Cryptography;
-using System.Text;
 using Microsoft.Graph;
 using Microsoft.Graph.Models;
 using Microsoft.Graph.Models.ODataErrors;
@@ -22,16 +20,23 @@ public sealed class OneDrivePollerService : IAsyncDisposable
     private readonly SyncOptions _options;
     private readonly SyncLock _syncLock;
     private readonly string _snapshotPath;
+    private readonly OneDriveSnapshot _initialSnapshot;
 
     private string? _driveId;
     private string _remoteRoot = "/";
 
-    public OneDrivePollerService(GraphServiceClient graph, SyncOptions options, SyncLock syncLock)
+    /// <param name="initialSnapshot">
+    /// The snapshot persisted by the previous run (see <see cref="OneDriveSnapshot.GetPath"/>).
+    /// It is only read, never modified, so it can be shared with the local watcher's startup scan.
+    /// </param>
+    public OneDrivePollerService(
+        GraphServiceClient graph, SyncOptions options, SyncLock syncLock, OneDriveSnapshot initialSnapshot)
     {
         _graph = graph ?? throw new ArgumentNullException(nameof(graph));
         _options = options ?? throw new ArgumentNullException(nameof(options));
         _syncLock = syncLock ?? throw new ArgumentNullException(nameof(syncLock));
-        _snapshotPath = ComputeSnapshotPath(options);
+        _initialSnapshot = initialSnapshot ?? throw new ArgumentNullException(nameof(initialSnapshot));
+        _snapshotPath = OneDriveSnapshot.GetPath(options);
     }
 
     public async Task RunAsync(CancellationToken cancellationToken)
@@ -39,10 +44,10 @@ public sealed class OneDrivePollerService : IAsyncDisposable
         _driveId = await GetDriveIdAsync(cancellationToken).ConfigureAwait(false);
         _remoteRoot = _options.NormalizedOneDrivePath();
 
-        var snapshot = await OneDriveSnapshot.LoadAsync(_snapshotPath, cancellationToken).ConfigureAwait(false);
+        var snapshot = _initialSnapshot;
 
         AnsiConsole.MarkupLine(
-            $"[green]OneDrive poller active[/] every {_options.OneDrivePollIntervalSeconds}s on {_remoteRoot.EscapeMarkup()}");
+            $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [green]OneDrive poller active[/] every {_options.OneDrivePollIntervalSeconds}s on {_remoteRoot.EscapeMarkup()}");
 
         try
         {
@@ -62,7 +67,7 @@ public sealed class OneDrivePollerService : IAsyncDisposable
                     catch (Exception ex)
                     {
                         AnsiConsole.MarkupLine(
-                            $"[red]OneDrive poll failed:[/] {ex.Message.EscapeMarkup()}");
+                            $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]OneDrive poll failed:[/] {ex.Message.EscapeMarkup()}");
                     }
                 }
 
@@ -142,6 +147,14 @@ public sealed class OneDrivePollerService : IAsyncDisposable
                 // (d) Created: ID not seen before.
                 await DownloadIfRemoteNewerAsync(relativePath, item, cancellationToken).ConfigureAwait(false);
             }
+        }
+
+        // Record which files exist locally once this cycle is done, so that on the next start the
+        // local watcher can tell "deleted locally while stopped" from "never synced down".
+        foreach (var entry in current.ByPath.Values)
+        {
+            var localPath = LocalPathFor(entry.RelativePath);
+            entry.LocalPresent = !IsExcluded(localPath) && File.Exists(localPath);
         }
 
         return current;
@@ -232,7 +245,7 @@ public sealed class OneDrivePollerService : IAsyncDisposable
         if (item.LastModifiedDateTime.HasValue)
             File.SetLastWriteTimeUtc(localPath, item.LastModifiedDateTime.Value.UtcDateTime);
 
-        AnsiConsole.MarkupLine($"[cyan]Downloaded[/] {relativePath.EscapeMarkup()}");
+        AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [cyan]Downloaded[/] {relativePath.EscapeMarkup()}");
     }
 
     private void DeleteLocalFile(string relativePath)
@@ -242,7 +255,7 @@ public sealed class OneDrivePollerService : IAsyncDisposable
         if (!File.Exists(localPath)) return;
 
         File.Delete(localPath);
-        AnsiConsole.MarkupLine($"[red]Deleted local[/] {relativePath.EscapeMarkup()}");
+        AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Deleted local[/] {relativePath.EscapeMarkup()}");
 
         var dir = Path.GetDirectoryName(localPath);
         while (!string.IsNullOrEmpty(dir) &&
@@ -280,13 +293,13 @@ public sealed class OneDrivePollerService : IAsyncDisposable
                 File.Delete(newLocalPath);
                 File.Move(oldLocalPath, newLocalPath);
                 AnsiConsole.MarkupLine(
-                    $"[yellow]Move conflict[/] {newRelativePath.EscapeMarkup()} — kept moved (newer) copy.");
+                    $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [yellow]Move conflict[/] {newRelativePath.EscapeMarkup()} — kept moved (newer) copy.");
             }
             else
             {
                 File.Delete(oldLocalPath);
                 AnsiConsole.MarkupLine(
-                    $"[yellow]Move conflict[/] {newRelativePath.EscapeMarkup()} — kept existing destination.");
+                    $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [yellow]Move conflict[/] {newRelativePath.EscapeMarkup()} — kept existing destination.");
             }
 
             CleanupEmptyParents(oldLocalPath);
@@ -296,7 +309,7 @@ public sealed class OneDrivePollerService : IAsyncDisposable
         File.Move(oldLocalPath, newLocalPath, overwrite: false);
         CleanupEmptyParents(oldLocalPath);
         AnsiConsole.MarkupLine(
-            $"[cyan]Moved local[/] {oldRelativePath.EscapeMarkup()} -> {newRelativePath.EscapeMarkup()}");
+            $"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [cyan]Moved local[/] {oldRelativePath.EscapeMarkup()} -> {newRelativePath.EscapeMarkup()}");
     }
 
     private void CleanupEmptyParents(string localPath)
@@ -365,17 +378,6 @@ public sealed class OneDrivePollerService : IAsyncDisposable
 
     private static string CombineRelative(string parent, string name) =>
         string.IsNullOrEmpty(parent) ? name : $"{parent}/{name}";
-
-    private static string ComputeSnapshotPath(SyncOptions options)
-    {
-        var key = $"{options.LocalPath}|{options.NormalizedOneDrivePath()}";
-        var hash = SHA256.HashData(Encoding.UTF8.GetBytes(key));
-        var hashStr = Convert.ToHexString(hash)[..8];
-        var dir = Path.Combine(
-            Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
-            "OneDriveSync");
-        return Path.Combine(dir, $"snapshot-{hashStr}.json");
-    }
 
     public ValueTask DisposeAsync() => ValueTask.CompletedTask;
 }

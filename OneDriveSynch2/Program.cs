@@ -13,7 +13,7 @@ Console.CancelKeyPress += (_, e) =>
 {
     e.Cancel = true;
     cts.Cancel();
-    AnsiConsole.MarkupLine("[grey]Shutdown requested — stopping watchers...[/]");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [grey]Shutdown requested — stopping watchers...[/]");
 };
 
 if (args.Contains("-h") || args.Contains("--help"))
@@ -32,12 +32,12 @@ try
 }
 catch (DirectoryNotFoundException ex)
 {
-    AnsiConsole.MarkupLine($"[red]Error:[/] {ex.Message.EscapeMarkup()}");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Error:[/] {ex.Message.EscapeMarkup()}");
     return 4;
 }
 catch (Exception ex)
 {
-    AnsiConsole.MarkupLine($"[red]Configuration error:[/] {ex.Message.EscapeMarkup()}");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Configuration error:[/] {ex.Message.EscapeMarkup()}");
     return 1;
 }
 
@@ -53,18 +53,23 @@ catch (OperationCanceledException)
 }
 catch (AuthenticationFailedException ex)
 {
-    AnsiConsole.MarkupLine($"[red]Authentication failed:[/] {ex.Message.EscapeMarkup()}");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss}  [red]Authentication failed:[/] {ex.Message.EscapeMarkup()}");
     return 2;
 }
 catch (Exception ex)
 {
-    AnsiConsole.MarkupLine($"[red]Authentication error:[/] {ex.Message.EscapeMarkup()}");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Authentication error:[/] {ex.Message.EscapeMarkup()}");
     return 2;
 }
 
+// Loaded once, before either service starts, so both see the state left by the previous run:
+// the poller diffs OneDrive against it, the local watcher's startup scan diffs the local folder.
+var startupSnapshot = await OneDriveSnapshot.LoadAsync(OneDriveSnapshot.GetPath(options), cts.Token)
+    .ConfigureAwait(false);
+
 using var syncLock = new SyncLock();
-await using var localWatcher = new LocalWatcherService(graph, options, syncLock);
-await using var oneDrivePoller = new OneDrivePollerService(graph, options, syncLock);
+await using var localWatcher = new LocalWatcherService(graph, options, syncLock, startupSnapshot);
+await using var oneDrivePoller = new OneDrivePollerService(graph, options, syncLock, startupSnapshot);
 
 try
 {
@@ -75,22 +80,22 @@ try
 }
 catch (OperationCanceledException)
 {
-    AnsiConsole.MarkupLine("[grey]Stopped.[/]");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [grey]Stopped.[/]");
     return 130;
 }
 catch (UnauthorizedAccessException ex)
 {
-    AnsiConsole.MarkupLine($"[red]Permission denied:[/] {ex.Message.EscapeMarkup()}");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Permission denied:[/] {ex.Message.EscapeMarkup()}");
     return 3;
 }
 catch (ODataError ex)
 {
-    AnsiConsole.MarkupLine($"[red]Graph error:[/] {ex.Message.EscapeMarkup()}");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Graph error:[/] {ex.Message.EscapeMarkup()}");
     return 5;
 }
 catch (Exception ex)
 {
-    AnsiConsole.MarkupLine($"[red]Unexpected error:[/] {ex.Message.EscapeMarkup()}");
+    AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Unexpected error:[/] {ex.Message.EscapeMarkup()}");
     return 5;
 }
 

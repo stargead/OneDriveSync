@@ -19,6 +19,20 @@ Uses `FileSystemWatcher` to detect changes inside the local folder (including al
 
 Changed/Created events are debounced by 500 ms so a file being written incrementally is only uploaded once.
 
+After an upload, the local file's modification time is set to the OneDrive item's `lastModifiedDateTime` (the upload time), just as a download sets it to OneDrive's. A synced file therefore has the same timestamp on both sides, and the poller does not download a file that was just uploaded. If the file was written again during the upload, its timestamp is left alone so that change is uploaded too.
+
+#### Startup scan
+
+`FileSystemWatcher` only sees changes made while the app runs, so on startup the local watcher compares the local folder with the snapshot of the last sync (see below) to catch up on what happened while it was stopped:
+
+| Local state at startup | Behavior |
+|---|---|
+| **New file**, or timestamp differs from the last sync | Queued like a Created/Changed event: upload if local is newer, `CONFLICT` if OneDrive is newer. |
+| **Unchanged** since the last sync | Skipped (no Graph call). OneDrive-side changes are left to the poller. |
+| **Missing**, but it existed locally at the last sync | Delete the OneDrive item, but only if it is unchanged on OneDrive since the last sync. If it was edited there, it is kept and the poller downloads it again. |
+
+Safeguards: files that were never synced down (e.g. in a folder that used to be excluded) are never deleted from OneDrive; folders the scan cannot read are skipped; and if the local folder is completely empty, no OneDrive deletions are made (an unmounted drive looks the same as a deliberate "delete everything").
+
 ### OneDrive Poller
 
 Periodically enumerates the remote OneDrive folder and reconciles it with the local folder. Change detection is driven by a persisted snapshot (stored in `~/.local/share/OneDriveSync/snapshot-{hash}.json`) that tracks each item by its OneDrive item ID.
@@ -158,7 +172,7 @@ Resolve the conflict manually (e.g. rename one copy, then save again to trigger 
 | File | Purpose |
 |---|---|
 | `~/.local/share/OneDriveSync/auth-record.json` | Cached OAuth2 authentication record (shared with v1). |
-| `~/.local/share/OneDriveSync/snapshot-{hash}.json` | OneDrive folder snapshot used by the poller to detect changes between polls. One file per local+remote path pair. |
+| `~/.local/share/OneDriveSync/snapshot-{hash}.json` | OneDrive folder snapshot used by the poller to detect changes between polls, and by the local watcher's startup scan. Each entry also records whether the file existed locally. One file per local+remote path pair. |
 
 ---
 
