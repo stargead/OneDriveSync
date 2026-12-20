@@ -62,20 +62,14 @@ catch (Exception ex)
     return 2;
 }
 
-// Loaded once, before either service starts, so both see the state left by the previous run:
-// the poller diffs OneDrive against it, the local watcher's startup scan diffs the local folder.
-var startupSnapshot = await OneDriveSnapshot.LoadAsync(OneDriveSnapshot.GetPath(options), cts.Token)
-    .ConfigureAwait(false);
-
-using var syncLock = new SyncLock();
-await using var localWatcher = new LocalWatcherService(graph, options, syncLock, startupSnapshot);
-await using var oneDrivePoller = new OneDrivePollerService(graph, options, syncLock, startupSnapshot);
+AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [grey]Mode: {options.Mode.ToString().ToLowerInvariant()}[/]");
 
 try
 {
-    await Task.WhenAll(
-        localWatcher.RunAsync(cts.Token),
-        oneDrivePoller.RunAsync(cts.Token)).ConfigureAwait(false);
+    if (options.Mode == SyncMode.Zip)
+        await new ZipBackupService(graph, options).RunAsync(cts.Token).ConfigureAwait(false);
+    else
+        await RunFileModeAsync(graph, options, cts.Token).ConfigureAwait(false);
     return 0;
 }
 catch (OperationCanceledException)
@@ -97,6 +91,23 @@ catch (Exception ex)
 {
     AnsiConsole.MarkupLine($"{DateTime.Now:dd-MM-yyyy HH:mm:ss} [red]Unexpected error:[/] {ex.Message.EscapeMarkup()}");
     return 5;
+}
+
+static async Task RunFileModeAsync(
+    Microsoft.Graph.GraphServiceClient graph, SyncOptions options, CancellationToken cancellationToken)
+{
+    // Loaded once, before either service starts, so both see the state left by the previous run:
+    // the poller diffs OneDrive against it, the local watcher's startup scan diffs the local folder.
+    var startupSnapshot = await OneDriveSnapshot.LoadAsync(OneDriveSnapshot.GetPath(options), cancellationToken)
+        .ConfigureAwait(false);
+
+    using var syncLock = new SyncLock();
+    await using var localWatcher = new LocalWatcherService(graph, options, syncLock, startupSnapshot);
+    await using var oneDrivePoller = new OneDrivePollerService(graph, options, syncLock, startupSnapshot);
+
+    await Task.WhenAll(
+        localWatcher.RunAsync(cancellationToken),
+        oneDrivePoller.RunAsync(cancellationToken)).ConfigureAwait(false);
 }
 
 static SyncOptions BuildOptions(string[] args)
@@ -124,6 +135,15 @@ static SyncOptions BuildOptions(string[] args)
 
     var excludePath = parsed.GetValueOrDefault("exclude") ?? config["Sync:ExcludePath"] ?? string.Empty;
 
+    // The mode comes from the command line only: file mode unless --mode zip is passed.
+    var modeRaw = parsed.GetValueOrDefault("mode") ?? "file";
+    var mode = modeRaw.Trim().ToLowerInvariant() switch
+    {
+        "file" => SyncMode.File,
+        "zip" => SyncMode.Zip,
+        _ => throw new InvalidOperationException($"Unknown mode '{modeRaw}'. Use --mode file or --mode zip."),
+    };
+
     return new SyncOptions
     {
         ClientId = clientId,
@@ -132,7 +152,22 @@ static SyncOptions BuildOptions(string[] args)
         OneDrivePath = remotePath,
         OneDrivePollIntervalSeconds = interval,
         ExcludePath = excludePath,
+        Mode = mode,
+        ZipOneDrivePath = parsed.GetValueOrDefault("zip-remote") ?? config["Zip:OneDrivePath"] ?? string.Empty,
+        ZipIntervalMinutes = ParseInt(
+            parsed.GetValueOrDefault("zip-interval") ?? config["Zip:IntervalMinutes"], 120, "Zip:IntervalMinutes"),
+        ZipMaxFiles = ParseInt(
+            parsed.GetValueOrDefault("zip-max") ?? config["Zip:MaxFiles"], 30, "Zip:MaxFiles"),
+        ZipPassword = config["Zip:Password"] ?? string.Empty,
+        ZipFilePrefix = string.IsNullOrWhiteSpace(config["Zip:FilePrefix"]) ? "backup" : config["Zip:FilePrefix"]!.Trim(),
     };
+}
+
+static int ParseInt(string? raw, int fallback, string name)
+{
+    if (string.IsNullOrWhiteSpace(raw)) return fallback;
+    if (int.TryParse(raw, out var value)) return value;
+    throw new InvalidOperationException($"{name} must be a whole number, got '{raw}'.");
 }
 
 static Dictionary<string, string> ParseArgs(string[] args)
@@ -146,6 +181,10 @@ static Dictionary<string, string> ParseArgs(string[] args)
         ["--tenant"] = "tenant",
         ["--interval"] = "interval",
         ["--exclude"] = "exclude",
+        ["--mode"] = "mode",
+        ["--zip-remote"] = "zip-remote",
+        ["--zip-interval"] = "zip-interval",
+        ["--zip-max"] = "zip-max",
     };
 
     for (var i = 0; i < args.Length; i++)
@@ -161,16 +200,22 @@ static Dictionary<string, string> ParseArgs(string[] args)
 
 static void PrintHelp()
 {
-    AnsiConsole.WriteLine("OneDriveSynch2 2.0.0 — bidirectional OneDrive folder sync.");
+    AnsiConsole.WriteLine("OneDriveSynch2 2.0.0 — OneDrive folder sync or zip backup.");
     AnsiConsole.WriteLine();
     AnsiConsole.WriteLine("Usage: onedrivesynch2 [options]");
     AnsiConsole.WriteLine();
     AnsiConsole.WriteLine("Options:");
-    AnsiConsole.WriteLine("  --local <path>       Local folder to watch.");
+    AnsiConsole.WriteLine("  --mode <file|zip>    file: bidirectional file-by-file sync (default).");
+    AnsiConsole.WriteLine("                       zip:  periodic password-protected zip backup of the");
+    AnsiConsole.WriteLine("                             local folder (password: Zip:Password in appsettings).");
+    AnsiConsole.WriteLine("  --local <path>       Local folder to sync / back up.");
     AnsiConsole.WriteLine("  --remote <path>      OneDrive folder (drive-root relative).");
     AnsiConsole.WriteLine("  --clientid <guid>    Azure AD application (client) ID.");
     AnsiConsole.WriteLine("  --tenant <id>        Azure AD tenant (default: consumers).");
-    AnsiConsole.WriteLine("  --interval <sec>     OneDrive poll interval in seconds (default: 60).");
-    AnsiConsole.WriteLine("  --exclude <paths>    Comma-separated local paths to exclude from sync.");
+    AnsiConsole.WriteLine("  --interval <sec>     File mode: OneDrive poll interval in seconds (default: 60).");
+    AnsiConsole.WriteLine("  --exclude <paths>    Comma-separated local paths to exclude.");
+    AnsiConsole.WriteLine("  --zip-remote <path>  Zip mode: OneDrive folder for the backups (default: --remote).");
+    AnsiConsole.WriteLine("  --zip-interval <min> Zip mode: minutes between backups (default: 120).");
+    AnsiConsole.WriteLine("  --zip-max <n>        Zip mode: backups to keep on OneDrive (default: 30).");
     AnsiConsole.WriteLine("  -h, --help           Show this help.");
 }

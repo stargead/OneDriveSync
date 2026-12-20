@@ -1,8 +1,15 @@
 # OneDriveSynch2
 
-Version 2.0.0 — bidirectional, real-time synchronization between a local folder and a OneDrive folder using the Microsoft Graph API.
+Version 2.0.0 — keeps a local folder in OneDrive using the Microsoft Graph API, in one of two modes:
 
-## How it works
+| Mode | Selected with | What it does |
+|---|---|---|
+| **file** (default) | nothing, or `--mode file` | Bidirectional, real-time sync, file by file. |
+| **zip** | `--mode zip` | Every 2 hours, zips the whole local folder with a password and uploads the zip. Keeps the newest 30 zips. |
+
+The mode is chosen on the command line only; there is no `appsettings.json` key for it.
+
+## How it works: file mode
 
 Two watchers run concurrently. A shared lock ensures they never process changes at the same time, preventing race conditions.
 
@@ -44,6 +51,24 @@ Periodically enumerates the remote OneDrive folder and reconciles it with the lo
 | **Updated** | Same ID and path, `lastModifiedDateTime` changed → download if OneDrive copy is newer than the local file. |
 | **Created** | Item ID not seen in the previous snapshot → download if OneDrive copy is newer than the local file (or if the local file does not exist). |
 
+## How it works: zip mode
+
+One-way backup: nothing is downloaded, and local files are never changed.
+
+1. Every `Zip:IntervalMinutes` (default 120), all files under `Sync:LocalPath` (minus `Sync:ExcludePath`) are packed into one zip, encrypted with **AES-256** using `Zip:Password`. Folder structure, hidden files and file timestamps are kept. The zip is built in a temporary file under `~/.local/share/OneDriveSync/zip-tmp/`, which is deleted afterwards.
+2. The zip is uploaded to `Zip:OneDrivePath` (or `Sync:OneDrivePath` when that is empty) as `{Zip:FilePrefix}_yyyyMMdd_HHmmss.zip` (local time), e.g. `backup_20261220_140000.zip`.
+3. If the folder then holds more than `Zip:MaxFiles` (default 30) backups, the oldest are deleted.
+
+Details:
+
+- **Schedule across restarts:** on startup the next backup is timed from the newest backup already on OneDrive, so restarting the app does not create an extra backup. With no backup yet (or the last one older than the interval), it backs up right away.
+- **Only its own backups are counted and deleted:** files whose names do not match `{prefix}_yyyyMMdd_HHmmss.zip` are left alone.
+- **Unreadable files or folders** are skipped with a warning; the rest is still backed up. A file still being written is captured as it was when zipping reached it.
+- **Empty local folder:** no backup is made (an unmounted drive would otherwise upload empty zips until every real backup had been rotated out).
+- **Failures** are logged and retried after 10 minutes instead of a full interval.
+- **Opening a backup:** AES-encrypted zips open in 7-Zip, WinRAR, PeaZip, Keka (macOS) and similar tools. The zip support built into Windows Explorer and macOS Archive Utility may not handle AES; use one of those tools instead.
+- **Backup folder vs. file-mode folder:** keep `Zip:OneDrivePath` outside `Sync:OneDrivePath` if file mode also runs. Otherwise file mode downloads every backup into the local folder, and each new backup then contains all the earlier ones. Zip mode prints a warning at startup when `Zip:OneDrivePath` is set to `Sync:OneDrivePath` or a folder inside it.
+
 ---
 
 ## Prerequisites
@@ -78,7 +103,15 @@ Configuration is merged from three sources in order (later sources override earl
   "Sync": {
     "LocalPath": "/path/to/local/folder",
     "OneDrivePath": "/RemoteFolder",
-    "OneDrivePollIntervalSeconds": 60
+    "OneDrivePollIntervalSeconds": 60,
+    "ExcludePath": ""
+  },
+  "Zip": {
+    "OneDrivePath": "/Backups/Zips",
+    "IntervalMinutes": 120,
+    "MaxFiles": 30,
+    "FilePrefix": "backup",
+    "Password": ""
   }
 }
 ```
@@ -87,9 +120,15 @@ Configuration is merged from three sources in order (later sources override earl
 |---|---|
 | `AzureAd:ClientId` | Azure AD application (client) ID. |
 | `AzureAd:TenantId` | `consumers` for personal accounts, `common` for personal + work, or a specific tenant GUID/domain. |
-| `Sync:LocalPath` | Absolute path to the local folder to watch. |
+| `Sync:LocalPath` | Absolute path to the local folder to sync (file mode) or back up (zip mode). |
 | `Sync:OneDrivePath` | Destination folder in OneDrive, relative to the drive root (e.g. `/Documents/Backup`). |
-| `Sync:OneDrivePollIntervalSeconds` | How often (in seconds) to poll OneDrive for remote changes. Default: `60`. |
+| `Sync:OneDrivePollIntervalSeconds` | File mode: how often (in seconds) to poll OneDrive for remote changes. Default: `60`. |
+| `Sync:ExcludePath` | Comma-separated local paths (absolute or relative to `LocalPath`) to leave out, in both modes. |
+| `Zip:OneDrivePath` | Zip mode: OneDrive folder for the backups, relative to the drive root. Optional: when empty, `Sync:OneDrivePath` is used. Precedence: `--zip-remote`, then `Zip:OneDrivePath`, then `--remote` / `Sync:OneDrivePath`. |
+| `Zip:IntervalMinutes` | Zip mode: minutes between backups. Default: `120`. |
+| `Zip:MaxFiles` | Zip mode: backups to keep in the backup folder; older ones are deleted. Default: `30`. |
+| `Zip:FilePrefix` | Zip mode: backup file name prefix. Default: `backup`. |
+| `Zip:Password` | Zip mode: password for the zips. **Required** in zip mode. Prefer `appsettings.Local.json` or the `ONEDRIVESYNCH2_Zip__Password` environment variable over a file you might share. There is deliberately no command-line option for it, since arguments are visible to other users in the process list. |
 
 ### Command-line options
 
@@ -97,18 +136,29 @@ Configuration is merged from three sources in order (later sources override earl
 Usage: onedrivesynch2 [options]
 
 Options:
-  --local <path>       Local folder to watch.
-  --remote <path>      OneDrive folder (drive-root relative, e.g. /Documents/Backup).
+  --mode <file|zip>    file: bidirectional file-by-file sync (default).
+                       zip:  periodic password-protected zip backup of the
+                             local folder (password: Zip:Password in appsettings).
+  --local <path>       Local folder to sync / back up.
+  --remote <path>      OneDrive folder (drive-root relative).
   --clientid <guid>    Azure AD application (client) ID.
   --tenant <id>        Azure AD tenant (default: consumers).
-  --interval <sec>     OneDrive poll interval in seconds (default: 60).
+  --interval <sec>     File mode: OneDrive poll interval in seconds (default: 60).
+  --exclude <paths>    Comma-separated local paths to exclude.
+  --zip-remote <path>  Zip mode: OneDrive folder for the backups (default: --remote).
+  --zip-interval <min> Zip mode: minutes between backups (default: 120).
+  --zip-max <n>        Zip mode: backups to keep on OneDrive (default: 30).
   -h, --help           Show this help.
 ```
 
-CLI arguments override `appsettings.json`. Example:
+CLI arguments override `appsettings.json`. Examples:
 
 ```bash
+# File mode (default)
 onedrivesynch2 --local ~/Documents --remote /Backup --interval 30
+
+# Zip mode: password from the environment, backups every hour, keep 48
+ONEDRIVESYNCH2_Zip__Password='...' onedrivesynch2 --mode zip --zip-remote /Backup/Zips --zip-interval 60 --zip-max 48
 ```
 
 ---
